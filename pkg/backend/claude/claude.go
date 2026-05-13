@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"time"
 
 	"github.com/0xLeo258/CLI-A2A-Adapter/pkg/backend"
 	"github.com/0xLeo258/CLI-A2A-Adapter/pkg/process"
@@ -60,7 +61,6 @@ func (b *Backend) Execute(ctx context.Context, sessionID, message string, opts b
 		return nil, fmt.Errorf("launch claude: %w", err)
 	}
 
-	// Transform raw line events into structured backend events
 	events := make(chan backend.Event, 64)
 	go func() {
 		defer close(events)
@@ -69,8 +69,8 @@ func (b *Backend) Execute(ctx context.Context, sessionID, message string, opts b
 				events <- raw
 				continue
 			}
-			// Parse Claude's streaming JSON output
-			parsed := b.parseStreamEvent(raw.Content)
+			// Parse Claude's streaming JSON output into structured events
+			parsed := parseClaudeEvent(raw.Content)
 			if parsed != nil {
 				events <- *parsed
 			}
@@ -84,25 +84,37 @@ func (b *Backend) Cancel(ctx context.Context, sessionID string) error {
 	return b.pm.Cancel(sessionID)
 }
 
-// claudeStreamEvent represents a JSON event from claude --output-format stream-json.
+// claudeStreamEvent represents a JSON event from `claude --output-format stream-json`.
 type claudeStreamEvent struct {
-	Type    string `json:"type"`
-	Content string `json:"content,omitempty"`
-	Message string `json:"message,omitempty"`
-	Tool    string `json:"tool,omitempty"`
-	Input   any    `json:"input,omitempty"`
-	Output  any    `json:"output,omitempty"`
+	Type       string `json:"type"`
+	Subtype    string `json:"subtype,omitempty"`
+	Content    string `json:"content,omitempty"`
+	Message    string `json:"message,omitempty"`
+	ToolID     string `json:"tool_use_id,omitempty"`
+	ToolName   string `json:"name,omitempty"`
+	Input      any    `json:"input,omitempty"`
+	Output     any    `json:"output,omitempty"`
+	IsError    bool   `json:"is_error,omitempty"`
+	CostUSD    any    `json:"cost_usd,omitempty"`
+	DurationMS any    `json:"duration_ms,omitempty"`
 }
 
-func (b *Backend) parseStreamEvent(line string) *backend.Event {
+func parseClaudeEvent(line string) *backend.Event {
 	var ev claudeStreamEvent
 	if err := json.Unmarshal([]byte(line), &ev); err != nil {
 		// Not JSON — treat as raw text
-		return &backend.Event{Type: backend.EventTextChunk, Content: line}
+		return &backend.Event{
+			Type:      backend.EventTextChunk,
+			Timestamp: time.Now(),
+			Content:   line,
+		}
 	}
 
+	now := time.Now()
+
 	switch ev.Type {
-	case "assistant", "text":
+	case "assistant":
+		// Agent text output
 		content := ev.Content
 		if content == "" {
 			content = ev.Message
@@ -110,29 +122,90 @@ func (b *Backend) parseStreamEvent(line string) *backend.Event {
 		if content == "" {
 			return nil
 		}
-		return &backend.Event{Type: backend.EventTextChunk, Content: content}
+		return &backend.Event{
+			Type:      backend.EventTextChunk,
+			Timestamp: now,
+			Content:   content,
+		}
+
 	case "tool_use":
-		meta := map[string]string{"tool": ev.Tool}
-		inputJSON, _ := json.Marshal(ev.Input)
+		// Agent is calling a tool
+		inputMap := toMap(ev.Input)
 		return &backend.Event{
-			Type:    backend.EventToolCall,
-			Content: string(inputJSON),
-			Meta:    meta,
+			Type:      backend.EventToolCall,
+			Timestamp: now,
+			Tool: &backend.ToolCall{
+				ID:    ev.ToolID,
+				Name:  ev.ToolName,
+				Input: inputMap,
+			},
 		}
+
 	case "tool_result":
-		outputJSON, _ := json.Marshal(ev.Output)
+		// Tool returned a result
+		outputMap := toMap(ev.Output)
 		return &backend.Event{
-			Type:    backend.EventToolResult,
-			Content: string(outputJSON),
-			Meta:    map[string]string{"tool": ev.Tool},
+			Type:      backend.EventToolResult,
+			Timestamp: now,
+			Result: &backend.ToolResult{
+				CallID:  ev.ToolID,
+				Name:    ev.ToolName,
+				Output:  outputMap,
+				IsError: ev.IsError,
+			},
 		}
-	case "result":
+
+	case "thinking":
 		content := ev.Content
 		if content == "" {
 			content = ev.Message
 		}
-		return &backend.Event{Type: backend.EventTextChunk, Content: content}
+		if content == "" {
+			return nil
+		}
+		return &backend.Event{
+			Type:      backend.EventThinking,
+			Timestamp: now,
+			Content:   content,
+		}
+
+	case "result":
+		// Final result message
+		content := ev.Content
+		if content == "" {
+			content = ev.Message
+		}
+		if content == "" {
+			return nil
+		}
+		return &backend.Event{
+			Type:      backend.EventTextChunk,
+			Timestamp: now,
+			Content:   content,
+			Meta:      map[string]string{"final": "true"},
+		}
+
 	default:
 		return nil
 	}
+}
+
+// toMap converts an arbitrary value to map[string]any.
+func toMap(v any) map[string]any {
+	if v == nil {
+		return nil
+	}
+	if m, ok := v.(map[string]any); ok {
+		return m
+	}
+	// Fallback: marshal and re-unmarshal
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return map[string]any{"raw": fmt.Sprintf("%v", v)}
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return map[string]any{"raw": string(raw)}
+	}
+	return m
 }

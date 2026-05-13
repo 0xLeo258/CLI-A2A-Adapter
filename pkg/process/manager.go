@@ -7,6 +7,7 @@ import (
 	"io"
 	"os/exec"
 	"sync"
+	"time"
 
 	"github.com/0xLeo258/CLI-A2A-Adapter/pkg/backend"
 )
@@ -117,8 +118,9 @@ func (m *Manager) Run(ctx context.Context, sessionID string, opts RunOpts) (<-ch
 			case <-ctx.Done():
 				return
 			case events <- backend.Event{
-				Type:    backend.EventTextChunk,
-				Content: scanner.Text(),
+				Type:      backend.EventTextChunk,
+				Timestamp: time.Now(),
+				Content:   scanner.Text(),
 			}:
 			}
 		}
@@ -133,13 +135,14 @@ func (m *Manager) Run(ctx context.Context, sessionID string, opts RunOpts) (<-ch
 				errMsg = err.Error()
 			}
 			events <- backend.Event{
-				Type:    backend.EventError,
-				Content: errMsg,
+				Type:      backend.EventError,
+				Timestamp: time.Now(),
+				Content:   errMsg,
 			}
 			return
 		}
 
-		events <- backend.Event{Type: backend.EventDone}
+		events <- backend.Event{Type: backend.EventDone, Timestamp: time.Now()}
 	}()
 
 	return events, nil

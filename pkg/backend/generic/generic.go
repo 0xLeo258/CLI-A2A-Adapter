@@ -5,13 +5,18 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/0xLeo258/CLI-A2A-Adapter/pkg/backend"
 	"github.com/0xLeo258/CLI-A2A-Adapter/pkg/process"
 )
 
 // Backend wraps an arbitrary CLI command as an A2A-compatible backend.
-// The user message is passed via stdin.
+// The user message is passed via stdin or {message} arg placeholder.
+// For generic CLIs without structured output, the adapter emits:
+//   - EventToolCall at process start (tool name = the binary)
+//   - EventTextChunk for each line of stdout
+//   - EventToolResult at process end (with exit status)
 type Backend struct {
 	pm   *process.Manager
 	cmd  string
@@ -75,8 +80,70 @@ func (b *Backend) Execute(ctx context.Context, sessionID, message string, opts b
 	events := make(chan backend.Event, 64)
 	go func() {
 		defer close(events)
+		now := time.Now()
+		callID := fmt.Sprintf("generic-%s-%d", sessionID, now.UnixMilli())
+
+		// Emit tool_call event to show what command is being run
+		events <- backend.Event{
+			Type:      backend.EventToolCall,
+			Timestamp: now,
+			Tool: &backend.ToolCall{
+				ID:   callID,
+				Name: "exec:" + b.cmd,
+				Input: map[string]any{
+					"command": b.cmd,
+					"args":    args,
+					"stdin":   truncate(stdin, 200),
+				},
+			},
+		}
+
+		// Stream stdout lines
+		var output strings.Builder
 		for raw := range rawEvents {
-			events <- raw
+			switch raw.Type {
+			case backend.EventError:
+				// Emit tool_result with error
+				events <- backend.Event{
+					Type:      backend.EventToolResult,
+					Timestamp: time.Now(),
+					Result: &backend.ToolResult{
+						CallID:  callID,
+						Name:    "exec:" + b.cmd,
+						Output:  map[string]any{"stderr": raw.Content},
+						IsError: true,
+					},
+				}
+				events <- raw
+				return
+
+			case backend.EventDone:
+				// Emit tool_result with accumulated output
+				events <- backend.Event{
+					Type:      backend.EventToolResult,
+					Timestamp: time.Now(),
+					Result: &backend.ToolResult{
+						CallID: callID,
+						Name:   "exec:" + b.cmd,
+						Output: map[string]any{
+							"stdout":    output.String(),
+							"exit_code": 0,
+						},
+						IsError: false,
+					},
+				}
+				events <- raw
+				return
+
+			default:
+				output.WriteString(raw.Content)
+				output.WriteString("\n")
+				events <- backend.Event{
+					Type:      backend.EventTextChunk,
+					Timestamp: time.Now(),
+					Content:   raw.Content,
+				}
+			}
 		}
 	}()
 
@@ -85,4 +152,11 @@ func (b *Backend) Execute(ctx context.Context, sessionID, message string, opts b
 
 func (b *Backend) Cancel(ctx context.Context, sessionID string) error {
 	return b.pm.Cancel(sessionID)
+}
+
+func truncate(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "..."
 }

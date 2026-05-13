@@ -13,7 +13,7 @@ import (
 )
 
 // CLIExecutor implements the a2asrv.AgentExecutor interface by delegating
-// to a CLI backend.
+// to a CLI backend and translating structured events into A2A protocol messages.
 type CLIExecutor struct {
 	b backend.Backend
 }
@@ -24,7 +24,7 @@ func NewCLIExecutor(b backend.Backend) *CLIExecutor {
 }
 
 // Execute handles an incoming A2A message by running the CLI backend and
-// streaming events back through the event queue.
+// streaming structured events (tool calls, results, text) through the A2A event queue.
 func (e *CLIExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, queue eventqueue.Queue) error {
 	message := extractUserMessage(reqCtx)
 	if message == "" {
@@ -48,16 +48,17 @@ func (e *CLIExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext
 		return queue.Write(ctx, ev)
 	}
 
-	// Stream artifact chunks, accumulate for final message
-	var output strings.Builder
+	// Stream events as A2A artifacts and status updates
+	var finalText strings.Builder
 	var artifactID a2a.ArtifactID
 
 	for ev := range events {
 		switch ev.Type {
 		case backend.EventTextChunk:
-			output.WriteString(ev.Content)
-			output.WriteString("\n")
-			// Stream as artifact update
+			finalText.WriteString(ev.Content)
+			finalText.WriteString("\n")
+
+			// Stream text as artifact update
 			var artEvent *a2a.TaskArtifactUpdateEvent
 			if artifactID == "" {
 				artEvent = a2a.NewArtifactEvent(reqCtx, a2a.TextPart{Text: ev.Content})
@@ -66,18 +67,68 @@ func (e *CLIExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext
 				artEvent = a2a.NewArtifactUpdateEvent(reqCtx, artifactID, a2a.TextPart{Text: ev.Content})
 			}
 			if err := queue.Write(ctx, artEvent); err != nil {
-				return fmt.Errorf("write artifact event: %w", err)
+				return fmt.Errorf("write text artifact: %w", err)
 			}
 
 		case backend.EventToolCall:
-			chunk := fmt.Sprintf("[tool_call: %s] %s", ev.Meta["tool"], ev.Content)
-			output.WriteString(chunk)
-			output.WriteString("\n")
+			// Emit tool call as a structured DataPart in a working status message
+			data := map[string]any{
+				"type": "function_call",
+				"name": ev.Tool.Name,
+				"id":   ev.Tool.ID,
+			}
+			if ev.Tool.Input != nil {
+				data["input"] = ev.Tool.Input
+			}
+
+			msg := a2a.NewMessage(a2a.MessageRoleAgent,
+				a2a.DataPart{
+					Data:     data,
+					Metadata: map[string]any{"type": "function_call"},
+				},
+			)
+			statusEv := a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateWorking, msg)
+			if err := queue.Write(ctx, statusEv); err != nil {
+				return fmt.Errorf("write tool_call event: %w", err)
+			}
 
 		case backend.EventToolResult:
-			chunk := fmt.Sprintf("[tool_result: %s] %s", ev.Meta["tool"], ev.Content)
-			output.WriteString(chunk)
-			output.WriteString("\n")
+			// Emit tool result as a structured DataPart
+			data := map[string]any{
+				"type":     "function_response",
+				"name":     ev.Result.Name,
+				"call_id":  ev.Result.CallID,
+				"is_error": ev.Result.IsError,
+			}
+			if ev.Result.Output != nil {
+				data["output"] = ev.Result.Output
+			}
+
+			msg := a2a.NewMessage(a2a.MessageRoleAgent,
+				a2a.DataPart{
+					Data:     data,
+					Metadata: map[string]any{"type": "function_response"},
+				},
+			)
+			statusEv := a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateWorking, msg)
+			if err := queue.Write(ctx, statusEv); err != nil {
+				return fmt.Errorf("write tool_result event: %w", err)
+			}
+
+		case backend.EventThinking:
+			// Emit thinking as artifact (separate from main output)
+			thinkPart := a2a.DataPart{
+				Data: map[string]any{
+					"type":    "thinking",
+					"content": ev.Content,
+				},
+				Metadata: map[string]any{"type": "thinking"},
+			}
+			msg := a2a.NewMessage(a2a.MessageRoleAgent, thinkPart)
+			statusEv := a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateWorking, msg)
+			if err := queue.Write(ctx, statusEv); err != nil {
+				return fmt.Errorf("write thinking event: %w", err)
+			}
 
 		case backend.EventError:
 			failEv := a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateFailed,
@@ -90,8 +141,8 @@ func (e *CLIExecutor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext
 		}
 	}
 
-	// Emit completed
-	result := strings.TrimSpace(output.String())
+	// Emit completed with final text summary
+	result := strings.TrimSpace(finalText.String())
 	if result == "" {
 		result = "(no output)"
 	}
